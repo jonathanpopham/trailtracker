@@ -9,6 +9,7 @@ name: salesforce-eval (tier 1)
 
 on:
   push:
+    branches: [main]
     paths:
       - "src/lang/salesforce/**"
       - "src/lang/apex/**"
