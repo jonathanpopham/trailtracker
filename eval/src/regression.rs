@@ -7,7 +7,9 @@
 
 use std::path::Path;
 
+use trailtracker::core::json::Json;
 use trailtracker::pipeline::{analyze_dir, Analysis};
+use trailtracker::violations::violations_report;
 
 pub struct RegressionResult {
     pub files: usize,
@@ -62,6 +64,44 @@ pub fn run(root: &Path) -> std::io::Result<RegressionResult> {
             "implausibly small graph: {} nodes",
             a.graph.node_count()
         ));
+    }
+
+    // Reject resolved CALLS edges with standard-library qualifiers.
+    for e in a.graph.edges() {
+        if e.kind != "CALLS" || e.props.get("resolved") != Some(&Json::Bool(true)) {
+            continue;
+        }
+        if let Some(Json::Str(q)) = e.props.get("qualifier") {
+            if q == "Vec"
+                || q == "Box"
+                || q.starts_with("std::")
+                || q.starts_with("core::")
+                || q.starts_with("alloc::")
+            {
+                violations.push(format!(
+                    "bogus external qualified call resolution: {} -> {} ({q})",
+                    e.from, e.to
+                ));
+            }
+        }
+    }
+
+    // Reject known phantom standard-library edges in layer-violation examples.
+    let report = violations_report(&a.graph);
+    const PHANTOM_STDLIB_TARGETS: [&str; 3] = [
+        "glossary.rs:lines",
+        "brief_projects.rs:write",
+        "brief.rs:file_name",
+    ];
+    for uv in &report.violations {
+        for ex in &uv.examples {
+            if PHANTOM_STDLIB_TARGETS
+                .iter()
+                .any(|suffix| ex.ends_with(suffix))
+            {
+                violations.push(format!("phantom stdlib edge in layer violations: {ex}"));
+            }
+        }
     }
 
     Ok(RegressionResult {

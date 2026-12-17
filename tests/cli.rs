@@ -2575,3 +2575,160 @@ fn deadcode_why_and_unknown_flag_follow_global_errors() {
     assert!(stderr.contains("--limit"), "{stderr}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// ---------------------------------------------------------------------------
+// Scope and exclude filtering: `--scope` presets and `--exclude` globs.
+// ---------------------------------------------------------------------------
+
+struct ScopeFixture {
+    dir: std::path::PathBuf,
+}
+
+impl ScopeFixture {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("tt-scope-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).expect("create src directory");
+        std::fs::create_dir_all(dir.join("demos")).expect("create demos directory");
+        std::fs::create_dir_all(dir.join("benchmarks")).expect("create benchmarks directory");
+        std::fs::write(dir.join("src/lib.rs"), "pub fn core_op() -> i32 { 1 }\n")
+            .expect("write src/lib.rs");
+        std::fs::write(
+            dir.join("demos/example.rs"),
+            "pub fn demo_op() -> i32 { 2 }\n",
+        )
+        .expect("write demos/example.rs");
+        std::fs::write(
+            dir.join("benchmarks/bench.rs"),
+            "pub fn bench_op() -> i32 { 3 }\n",
+        )
+        .expect("write benchmarks/bench.rs");
+        Self { dir }
+    }
+
+    fn as_str(&self) -> &str {
+        self.dir.to_str().expect("temp fixture path must be utf-8")
+    }
+}
+
+impl Drop for ScopeFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn scope_production_excludes_demos_and_benchmarks_but_keeps_src() {
+    let fixture = ScopeFixture::new("production");
+    let dir = fixture.as_str();
+
+    // Default stats include files in src, demos, and benchmarks.
+    let default_text = stdout_of(&["stats", dir, "--json"]);
+    let default_doc =
+        mini_json::parse(default_text.trim_end()).expect("default stats --json must be valid JSON");
+    assert_eq!(
+        default_doc.get("files"),
+        Some(&mini_json::V::Num(3.0)),
+        "default stats must count all three fixture files"
+    );
+
+    // Production scope excludes demos and benchmarks while keeping src.
+    let prod_text = stdout_of(&["stats", dir, "--scope", "production", "--json"]);
+    let prod_doc =
+        mini_json::parse(prod_text.trim_end()).expect("production stats --json must be valid JSON");
+    assert_eq!(
+        prod_doc.get("files"),
+        Some(&mini_json::V::Num(1.0)),
+        "--scope production must count only src/lib.rs"
+    );
+
+    let graph_out = stdout_of(&["graph", dir, "--scope", "production"]);
+    assert!(
+        graph_out.contains("src/lib.rs"),
+        "--scope production must retain src/lib.rs"
+    );
+    assert!(
+        !graph_out.contains("demos/example.rs"),
+        "--scope production must exclude demos/example.rs"
+    );
+    assert!(
+        !graph_out.contains("benchmarks/bench.rs"),
+        "--scope production must exclude benchmarks/bench.rs"
+    );
+}
+
+#[test]
+fn exclude_glob_omits_matching_files_and_keeps_others() {
+    let fixture = ScopeFixture::new("exclude-glob");
+    let dir = fixture.as_str();
+
+    let text = stdout_of(&["stats", dir, "--exclude", "demos/**", "--json"]);
+    let doc = mini_json::parse(text.trim_end()).expect("exclude stats --json must be valid JSON");
+    assert_eq!(
+        doc.get("files"),
+        Some(&mini_json::V::Num(2.0)),
+        "--exclude demos/** must exclude demos/example.rs and keep two files"
+    );
+
+    let graph_out = stdout_of(&["graph", dir, "--exclude", "demos/**"]);
+    assert!(
+        graph_out.contains("src/lib.rs"),
+        "--exclude demos/** must retain src/lib.rs"
+    );
+    assert!(
+        graph_out.contains("benchmarks/bench.rs"),
+        "--exclude demos/** must retain benchmarks/bench.rs"
+    );
+    assert!(
+        !graph_out.contains("demos/example.rs"),
+        "--exclude demos/** must exclude demos/example.rs"
+    );
+}
+
+#[test]
+fn scope_invalid_exits_2_with_fix_hint() {
+    let out = bin()
+        .args(["stats", CORPUS, "--scope", "invalid"])
+        .output()
+        .expect("run stats with invalid scope");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "--scope invalid must exit with usage code 2"
+    );
+    assert!(out.stdout.is_empty(), "errors must not write to stdout");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("fix:"),
+        "--scope invalid stderr must include a fix hint: {err}"
+    );
+}
+
+#[test]
+fn capabilities_documents_scope_and_exclude_global_flags() {
+    let text = stdout_of(&["capabilities"]);
+    let doc = mini_json::parse(text.trim_end()).expect("capabilities must be valid JSON");
+    let global_flags = doc
+        .get("global_flags")
+        .and_then(|v| v.as_arr())
+        .expect("capabilities must contain global_flags array");
+
+    for expected in ["--scope", "--exclude"] {
+        let space_prefix = format!("{expected} ");
+        let eq_prefix = format!("{expected}=");
+        let found = global_flags.iter().any(|entry| {
+            entry
+                .get("flag")
+                .and_then(|v| v.as_str())
+                .is_some_and(|flag| {
+                    flag == expected
+                        || flag.starts_with(&space_prefix)
+                        || flag.starts_with(&eq_prefix)
+                })
+        });
+        assert!(
+            found,
+            "capabilities global_flags must document '{expected}': {text}"
+        );
+    }
+}
