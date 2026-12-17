@@ -159,6 +159,7 @@ const QUERY_KINDS: &[&str] = &["what-touches", "blast-radius", "uses", "deepest-
 /// trailtracker: <message>
 ///   fix: <fix>
 /// ```
+#[derive(Debug)]
 struct CliError {
     exit: u8,
     message: String,
@@ -222,9 +223,110 @@ fn done(result: Result<(), CliError>) -> Result<u8, CliError> {
     result.map(|()| 0)
 }
 
+/// Scope and glob exclusion filters parsed from global CLI flags.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ScopeFilter {
+    scope_production: bool,
+    exclude_globs: Vec<String>,
+}
+
+thread_local! {
+    static ACTIVE_SCOPE: std::cell::RefCell<ScopeFilter> =
+        std::cell::RefCell::new(ScopeFilter::default());
+}
+
+fn active_scope() -> ScopeFilter {
+    ACTIVE_SCOPE.with(|cell| cell.borrow().clone())
+}
+
+fn set_active_scope(filter: ScopeFilter) {
+    ACTIVE_SCOPE.with(|cell| {
+        *cell.borrow_mut() = filter;
+    });
+}
+
+fn parse_scope_value(value: &str) -> Result<bool, CliError> {
+    match value {
+        "all" => Ok(false),
+        "production" => Ok(true),
+        other => Err(unknown_value_error("scope", other, &["all", "production"])
+            .fix("pass `--scope all` or `--scope production`.")),
+    }
+}
+
+struct ScopeResetGuard;
+
+impl Drop for ScopeResetGuard {
+    fn drop(&mut self) {
+        set_active_scope(ScopeFilter::default());
+    }
+}
+
+/// Extract global `--scope` and `--exclude` flags before command dispatch.
+fn extract_scope_flags(args: &[String]) -> Result<(ScopeFilter, Vec<String>), CliError> {
+    let mut filter = ScopeFilter::default();
+    let mut remaining = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            remaining.extend(args[i..].iter().cloned());
+            break;
+        }
+        if arg == "--scope" {
+            let Some(val) = args.get(i + 1) else {
+                return Err(CliError::usage("`--scope` requires a value")
+                    .fix("pass `--scope all` or `--scope production`."));
+            };
+            filter.scope_production = parse_scope_value(val)?;
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--scope=") {
+            if val.is_empty() {
+                return Err(CliError::usage("`--scope` requires a value")
+                    .fix("pass `--scope all` or `--scope production`."));
+            }
+            filter.scope_production = parse_scope_value(val)?;
+            i += 1;
+        } else if arg == "--exclude" {
+            let Some(glob) = args.get(i + 1) else {
+                return Err(CliError::usage("`--exclude` requires a glob pattern").fix(
+                    "pass a non-empty repository-relative glob such as `--exclude demos/**`.",
+                ));
+            };
+            if glob.trim().is_empty() || glob.starts_with('-') {
+                return Err(
+                    CliError::usage("`--exclude` requires a non-empty glob pattern").fix(
+                        "pass a repository-relative glob such as `--exclude demos/**`, or `--exclude=<GLOB>` for patterns starting with `-`.",
+                    ),
+                );
+            }
+            filter.exclude_globs.push(glob.clone());
+            i += 2;
+        } else if let Some(glob) = arg.strip_prefix("--exclude=") {
+            if glob.trim().is_empty() {
+                return Err(
+                    CliError::usage("`--exclude` requires a non-empty glob pattern").fix(
+                        "pass a non-empty repository-relative glob such as `--exclude demos/**`.",
+                    ),
+                );
+            }
+            filter.exclude_globs.push(glob.to_string());
+            i += 1;
+        } else {
+            remaining.push(args[i].clone());
+            i += 1;
+        }
+    }
+    Ok((filter, remaining))
+}
+
 fn run(args: &[String]) -> Result<u8, CliError> {
-    let command = args.first().map(String::as_str).unwrap_or("help");
-    let rest = args.get(1..).unwrap_or(&[]);
+    let _scope_guard = ScopeResetGuard;
+    set_active_scope(ScopeFilter::default());
+    let (scope, filtered_args) = extract_scope_flags(args)?;
+    set_active_scope(scope);
+    let command = filtered_args.first().map(String::as_str).unwrap_or("help");
+    let rest = filtered_args.get(1..).unwrap_or(&[]);
     match command {
         "graph" => done(cmd_graph(rest)),
         "cpg" => done(cmd_cpg(rest)),
@@ -331,11 +433,18 @@ fn split_args<'a>(cmd: &str, rest: &'a [String]) -> Result<CmdArgs<'a>, CliError
                 ));
             }
             flag if flag.starts_with('-') => {
-                let known = ["--json", "--robot", "--incremental", "--no-ignore"];
+                let known = [
+                    "--json",
+                    "--robot",
+                    "--incremental",
+                    "--no-ignore",
+                    "--scope",
+                    "--exclude",
+                ];
                 let fix = match closest(flag, &known) {
                     Some(k) => format!("did you mean `{k}`? Run `trailtracker help` for usage."),
                     None => format!(
-                        "`trailtracker {cmd}` accepts --json/--robot/--incremental/--no-ignore; \
+                        "`trailtracker {cmd}` accepts --json/--robot/--incremental/--no-ignore/--scope/--exclude; \
                          run `trailtracker help` for usage."
                     ),
                 };
@@ -415,6 +524,7 @@ fn analyze(dir: &str, incremental: bool, no_ignore: bool) -> Result<Analysis, Cl
             ),
         );
     }
+    let scope = active_scope();
     let opts = AnalyzeOptions {
         cpg: false,
         cache_dir: (incremental || env_cache_enabled()).then(|| {
@@ -423,6 +533,8 @@ fn analyze(dir: &str, incremental: bool, no_ignore: bool) -> Result<Analysis, Cl
                 .unwrap_or_else(|| path.join(".trailtracker-cache"))
         }),
         no_ignore,
+        scope_production: scope.scope_production,
+        exclude_globs: scope.exclude_globs,
     };
     analyze_dir_with(path, &opts)
         .map_err(|e| CliError::analysis(format!("failed to analyze {dir}: {e}")))
@@ -491,11 +603,14 @@ fn cmd_cpg(rest: &[String]) -> Result<(), CliError> {
             ),
         );
     }
+    let scope = active_scope();
     let analysis = analyze_dir_opts(
         path,
         AnalyzeOptions {
             cpg: true,
             no_ignore: parsed.no_ignore,
+            scope_production: scope.scope_production,
+            exclude_globs: scope.exclude_globs,
             ..Default::default()
         },
     )
@@ -2931,6 +3046,13 @@ fn read_rewrite_target(dir: &str, file: &str) -> Result<(std::path::PathBuf, Str
 /// (machine contract) and `doctor robot-docs` (agent handbook). Exit codes:
 /// 0 healthy, 1 findings present, 2 usage, 3 DIR missing.
 fn cmd_doctor(rest: &[String]) -> Result<u8, CliError> {
+    let scope = active_scope();
+    if scope.scope_production || !scope.exclude_globs.is_empty() {
+        return Err(
+            CliError::usage("`doctor` does not support `--scope` or `--exclude`")
+                .fix("run `trailtracker doctor [DIR]` without scope filters."),
+        );
+    }
     // Reflection sub-verbs take precedence over DIR. (To diagnose a directory
     // literally named `capabilities`, pass `./capabilities`.)
     match rest.first().map(String::as_str) {
@@ -3570,6 +3692,30 @@ fn capabilities_json() -> Json {
                         ),
                     ),
                 ]),
+                Json::obj([
+                    ("flag", Json::str("--scope <all|production>")),
+                    (
+                        "meaning",
+                        Json::str(
+                            "Select the analysis scope (default: all). `--scope production` \
+                             excludes eval/corpus/, tests, test, __tests__, demos, demo, \
+                             examples, benchmarks, bench, fixtures, testdata, and docs-site. \
+                             Non-directory commands ignore `--scope`.",
+                        ),
+                    ),
+                ]),
+                Json::obj([
+                    ("flag", Json::str("--exclude <GLOB>")),
+                    (
+                        "meaning",
+                        Json::str(
+                            "Repeatable repository-relative glob exclusion (example: \
+                             --exclude demos/**). Uses the pipeline gitignore glob subset \
+                             (*, ?, **, slash anchoring). Non-directory commands ignore \
+                             `--exclude`.",
+                        ),
+                    ),
+                ]),
             ]),
         ),
         (
@@ -3832,6 +3978,13 @@ GITIGNORE (default on, opt out with --no-ignore):\n\
     not source and corrupt stats and every derived view. Trees without .git\n\
     are never filtered. --no-ignore analyzes everything on disk.\n\
 \n\
+SCOPE AND EXCLUSIONS (opt-in):\n\
+    --scope <all|production> selects the analysis scope (default `all`).\n\
+    `--scope production` excludes eval/corpus/ and tests, test, __tests__,\n\
+    demos, demo, examples, benchmarks, bench, fixtures, testdata, and\n\
+    docs-site directories. --exclude <GLOB> is repeatable and excludes\n\
+    matching repository-relative paths (for example `--exclude demos/**`).\n\
+\n\
 EXIT CODES:\n\
     0  success\n\
     1  doctor/arch-verify/violations only: findings present; deadcode also\n\
@@ -3841,4 +3994,67 @@ EXIT CODES:\n\
     4  analysis failure (internal error)\n",
         extractors = extractor_names.join(", ")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn extract_scope_flags_parses_before_and_after_command() {
+        let (filter, rest) = extract_scope_flags(&s(&[
+            "--scope",
+            "production",
+            "brief",
+            ".",
+            "--exclude",
+            "demos/**",
+            "--exclude=eval/corpus/**",
+        ]))
+        .unwrap();
+        assert!(filter.scope_production);
+        assert_eq!(filter.exclude_globs, vec!["demos/**", "eval/corpus/**"]);
+        assert_eq!(rest, s(&["brief", "."]));
+
+        let (filter_eq, rest_eq) =
+            extract_scope_flags(&s(&["graph", ".", "--scope=production", "--scope=all"])).unwrap();
+        assert!(!filter_eq.scope_production);
+        assert!(filter_eq.exclude_globs.is_empty());
+        assert_eq!(rest_eq, s(&["graph", "."]));
+    }
+
+    #[test]
+    fn extract_scope_flags_rejects_invalid_and_missing_values() {
+        for bad in [
+            s(&["graph", ".", "--scope"]),
+            s(&["graph", ".", "--scope="]),
+            s(&["graph", ".", "--scope", "staging"]),
+            s(&["graph", ".", "--scope=staging"]),
+            s(&["graph", ".", "--exclude"]),
+            s(&["graph", ".", "--exclude="]),
+            s(&["graph", ".", "--exclude", ""]),
+            s(&["graph", ".", "--exclude", "   "]),
+            s(&["stats", ".", "--exclude", "--json"]),
+        ] {
+            let err = extract_scope_flags(&bad).unwrap_err();
+            assert_eq!(err.exit, EXIT_USAGE, "expected usage exit for {bad:?}");
+            assert!(err.fix.is_some(), "expected fix hint for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn extract_scope_flags_stops_at_double_dash_and_doctor_rejects_scope() {
+        let (filter, rest) =
+            extract_scope_flags(&s(&["search", ".", "--", "--scope", "production"])).unwrap();
+        assert!(!filter.scope_production);
+        assert_eq!(rest, s(&["search", ".", "--", "--scope", "production"]));
+
+        let err = run(&s(&["doctor", ".", "--scope", "production"])).unwrap_err();
+        assert_eq!(err.exit, EXIT_USAGE);
+        assert!(!active_scope().scope_production);
+    }
 }

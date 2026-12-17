@@ -29,6 +29,7 @@
 {"id":"unresolved::Some","kind":"UnresolvedSymbol","name":"Some","properties":{"role":"call","unresolved":true},"record":"node"}
 {"id":"unresolved::and_then","kind":"UnresolvedSymbol","name":"and_then","properties":{"role":"call","unresolved":true},"record":"node"}
 {"id":"unresolved::apply","kind":"UnresolvedSymbol","name":"apply","properties":{"role":"call","unresolved":true},"record":"node"}
+{"id":"unresolved::new","kind":"UnresolvedSymbol","name":"new","properties":{"role":"call","unresolved":true},"record":"node"}
 {"id":"unresolved::next","kind":"UnresolvedSymbol","name":"next","properties":{"role":"call","unresolved":true},"record":"node"}
 {"id":"unresolved::ok","kind":"UnresolvedSymbol","name":"ok","properties":{"role":"call","unresolved":true},"record":"node"}
 {"id":"unresolved::push","kind":"UnresolvedSymbol","name":"push","properties":{"role":"call","unresolved":true},"record":"node"}
@@ -71,13 +72,13 @@
 {"from":"fn::crate::ops::Engine::step#43","kind":"CALLS","properties":{"callee":"combine","candidate_count":1,"method":true,"resolution":"receiver","resolved":true},"record":"edge","to":"fn::crate::ops::Engine::combine#48"}
 {"from":"fn::crate::ops::Engine::step#43","kind":"CALLS","properties":{"callee":"pick","candidate_count":1,"method":false,"resolution":"local","resolved":true},"record":"edge","to":"fn::crate::ops::pick#65"}
 {"from":"fn::crate::ops::Engine::step#43","kind":"USES_TYPE","properties":{"type_name":"Step"},"record":"edge","to":"type::crate::ops::Step"}
-{"from":"fn::crate::ops::pick#65","kind":"CALLS","properties":{"callee":"new","candidate_count":1,"method":false,"qualifier":"Box","resolution":"global","resolved":true},"record":"edge","to":"fn::crate::ops::Engine::new#31"}
+{"from":"fn::crate::ops::pick#65","kind":"CALLS","properties":{"callee":"new","candidate_count":0,"method":false,"qualifier":"Box","resolution":"external","resolved":false},"record":"edge","to":"unresolved::new"}
 {"from":"fn::crate::ops::pick#65","kind":"USES_TYPE","properties":{"type_name":"Op"},"record":"edge","to":"type::crate::ops::Op"}
 {"from":"fn::crate::ops::pick#65","kind":"USES_TYPE","properties":{"type_name":"OpKind"},"record":"edge","to":"type::crate::ops::OpKind"}
-{"from":"fn::crate::parser::parse#7","kind":"CALLS","properties":{"callee":"new","candidate_count":1,"method":false,"qualifier":"Vec","resolution":"global","resolved":true},"record":"edge","to":"fn::crate::ops::Engine::new#31"}
 {"from":"fn::crate::parser::parse#7","kind":"CALLS","properties":{"callee":"symbol","candidate_count":1,"method":false,"resolution":"local","resolved":true},"record":"edge","to":"fn::crate::parser::symbol#22"}
 {"from":"fn::crate::parser::parse#7","kind":"CALLS","properties":{"callee":"Some","candidate_count":0,"method":false,"resolution":"external","resolved":false},"record":"edge","to":"unresolved::Some"}
 {"from":"fn::crate::parser::parse#7","kind":"CALLS","properties":{"callee":"and_then","candidate_count":0,"method":true,"resolution":"external","resolved":false},"record":"edge","to":"unresolved::and_then"}
+{"from":"fn::crate::parser::parse#7","kind":"CALLS","properties":{"callee":"new","candidate_count":0,"method":false,"qualifier":"Vec","resolution":"external","resolved":false},"record":"edge","to":"unresolved::new"}
 {"from":"fn::crate::parser::parse#7","kind":"CALLS","properties":{"callee":"next","candidate_count":0,"method":true,"resolution":"external","resolved":false},"record":"edge","to":"unresolved::next"}
 {"from":"fn::crate::parser::parse#7","kind":"CALLS","properties":{"callee":"ok","candidate_count":0,"method":true,"resolution":"external","resolved":false},"record":"edge","to":"unresolved::ok"}
 {"from":"fn::crate::parser::parse#7","kind":"CALLS","properties":{"callee":"push","candidate_count":0,"method":true,"resolution":"external","resolved":false},"record":"edge","to":"unresolved::push"}

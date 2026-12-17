@@ -74,6 +74,8 @@ fn lower_impl(
         type_by_name: BTreeMap::new(),
         imports: Vec::new(),
         cur_file: 0,
+        cur_rel: String::new(),
+        in_test_scope: false,
     };
 
     let pkg_id = lo.pkg_id();
@@ -104,6 +106,8 @@ fn lower_impl(
     for (idx, f) in files.iter().enumerate() {
         lo.imports.push(BTreeMap::new());
         lo.cur_file = idx;
+        lo.cur_rel = f.rel_path.clone();
+        lo.in_test_scope = is_test_path(&f.rel_path, &f.module_path);
         let li = LineIndex::new(f.source);
         let leaf = lo.ensure_modules(&f.module_path);
         let file_id = format!("file::{}", f.rel_path);
@@ -180,6 +184,101 @@ fn lower_impl(
     lo.g
 }
 
+/// Sorted Rust standard-library method names excluded from unanchored global lookup.
+const RUST_STDLIB_METHODS: &[&str] = &[
+    "as_bytes",
+    "as_mut",
+    "as_ref",
+    "as_slice",
+    "as_str",
+    "chars",
+    "clone",
+    "cloned",
+    "collect",
+    "contains",
+    "contains_key",
+    "copied",
+    "count",
+    "default",
+    "display",
+    "ends_with",
+    "entry",
+    "err",
+    "expect",
+    "extend",
+    "file_name",
+    "filter",
+    "filter_map",
+    "find",
+    "flat_map",
+    "fmt",
+    "from",
+    "get",
+    "get_mut",
+    "insert",
+    "into",
+    "into_iter",
+    "is_dir",
+    "is_empty",
+    "is_err",
+    "is_file",
+    "is_none",
+    "is_ok",
+    "is_some",
+    "iter",
+    "iter_mut",
+    "join",
+    "keys",
+    "last",
+    "len",
+    "lines",
+    "lock",
+    "map",
+    "map_err",
+    "next",
+    "ok",
+    "or_default",
+    "or_insert",
+    "or_insert_with",
+    "parent",
+    "parse",
+    "path",
+    "pop",
+    "push",
+    "push_str",
+    "read",
+    "read_to_string",
+    "remove",
+    "replace",
+    "retain",
+    "sort",
+    "sort_by",
+    "split",
+    "split_once",
+    "starts_with",
+    "strip_prefix",
+    "strip_suffix",
+    "take",
+    "to_lowercase",
+    "to_owned",
+    "to_path_buf",
+    "to_str",
+    "to_string",
+    "to_string_lossy",
+    "trim",
+    "trim_end",
+    "trim_matches",
+    "trim_start",
+    "unwrap",
+    "unwrap_or",
+    "unwrap_or_default",
+    "unwrap_or_else",
+    "values",
+    "write",
+    "write_all",
+    "write_fmt",
+];
+
 struct Lowerer {
     g: Graph,
     package: String,
@@ -197,6 +296,8 @@ struct Lowerer {
     /// Per-file import maps: imported leaf name → full path segments.
     imports: Vec<BTreeMap<String, Vec<String>>>,
     cur_file: usize,
+    cur_rel: String,
+    in_test_scope: bool,
 }
 
 struct PendingFn<'a> {
@@ -319,6 +420,10 @@ impl Lowerer {
                 }
                 cst::EXTERN_BLOCK => {
                     if let Some(inner) = item.child(cst::ITEM_BLOCK) {
+                        let prev_test = self.in_test_scope;
+                        if has_cfg_test(item, src) {
+                            self.in_test_scope = true;
+                        }
                         self.walk_items(
                             inner,
                             file_id,
@@ -330,6 +435,7 @@ impl Lowerer {
                             pend_fns,
                             pend_types,
                         );
+                        self.in_test_scope = prev_test;
                     }
                 }
                 _ => {}
@@ -373,20 +479,27 @@ impl Lowerer {
         self.g
             .add_edge(container_id, edge::DECLARES, id.clone(), vec![]);
 
-        // Indexes for the resolution ladder.
-        self.fn_by_name
-            .entry(name.clone())
-            .or_default()
-            .push(id.clone());
+        // Register module-scoped and type-scoped indexes for every function.
+        // Exclude test-scoped definitions from crate-wide fallback indexes.
+        let in_test =
+            self.in_test_scope || is_test_path(&self.cur_rel, mod_path) || has_cfg_test(item, src);
+        if !in_test {
+            self.fn_by_name
+                .entry(name.clone())
+                .or_default()
+                .push(id.clone());
+        }
         self.fn_by_module
             .entry((module_join, name.clone()))
             .or_default()
             .push(id.clone());
         if let Some(o) = owner_type {
-            self.method_by_name
-                .entry(name.clone())
-                .or_default()
-                .push(id.clone());
+            if !in_test {
+                self.method_by_name
+                    .entry(name.clone())
+                    .or_default()
+                    .push(id.clone());
+            }
             self.method_by_type
                 .entry((o.name.clone(), name.clone()))
                 .or_default()
@@ -494,6 +607,10 @@ impl Lowerer {
             id: self_type_id,
         };
         if let Some(inner) = item.child(cst::ITEM_BLOCK) {
+            let prev_test = self.in_test_scope;
+            if has_cfg_test(item, src) {
+                self.in_test_scope = true;
+            }
             self.walk_items(
                 inner,
                 file_id,
@@ -505,6 +622,7 @@ impl Lowerer {
                 pend_fns,
                 pend_types,
             );
+            self.in_test_scope = prev_test;
         }
     }
 
@@ -524,6 +642,7 @@ impl Lowerer {
             Some(n) => n.to_string(),
             None => return,
         };
+        let is_test_mod = matches!(name.as_str(), "test" | "tests") || has_cfg_test(item, src);
         let mut child_path = mod_path.to_vec();
         child_path.push(name.clone());
         let mod_id = format!("mod::crate::{}", child_path.join("::"));
@@ -541,6 +660,10 @@ impl Lowerer {
         self.g
             .add_edge(container_id, edge::CONTAINS, mod_id.clone(), vec![]);
         if let Some(inner) = item.child(cst::ITEM_BLOCK) {
+            let prev_test = self.in_test_scope;
+            if is_test_mod {
+                self.in_test_scope = true;
+            }
             self.walk_items(
                 inner,
                 file_id,
@@ -552,6 +675,7 @@ impl Lowerer {
                 pend_fns,
                 pend_types,
             );
+            self.in_test_scope = prev_test;
         }
     }
 
@@ -677,6 +801,12 @@ impl Lowerer {
         }
 
         if !call.path.is_empty() {
+            if self.is_external_qualifier(&call.path, ctx) {
+                return Resolution {
+                    outcome: Outcome::None,
+                    level: "external",
+                };
+            }
             // Qualified-type: `Type::m()` / `Self::m()`.
             let qual_last = call.path.last().unwrap();
             let type_name = if qual_last == "Self" {
@@ -699,19 +829,24 @@ impl Lowerer {
             if !c.is_empty() {
                 return mk(c, "qualified");
             }
-        } else {
-            // Local module.
-            let c = self.fns_in_module(&ctx.module_join, &call.name);
-            if !c.is_empty() {
-                return mk(c, "local");
-            }
-            // File imports.
-            if let Some(segs) = ctx.imports.get(&call.name) {
-                if let Some(modj) = self.import_module_join(segs) {
-                    let c = self.fns_in_module(&modj, &call.name);
-                    if !c.is_empty() {
-                        return mk(c, "import");
-                    }
+            // Stop at the explicit qualifier boundary instead of searching crate-wide globals.
+            return Resolution {
+                outcome: Outcome::None,
+                level: "external",
+            };
+        }
+
+        // Local module.
+        let c = self.fns_in_module(&ctx.module_join, &call.name);
+        if !c.is_empty() {
+            return mk(c, "local");
+        }
+        // File imports.
+        if let Some(segs) = ctx.imports.get(&call.name) {
+            if let Some(modj) = self.import_module_join(segs) {
+                let c = self.fns_in_module(&modj, &call.name);
+                if !c.is_empty() {
+                    return mk(c, "import");
                 }
             }
         }
@@ -805,7 +940,24 @@ impl Lowerer {
     }
 
     fn global_methods(&self, name: &str) -> Vec<String> {
+        if RUST_STDLIB_METHODS.binary_search(&name).is_ok() {
+            return Vec::new();
+        }
         self.method_by_name.get(name).cloned().unwrap_or_default()
+    }
+
+    /// Report whether a qualifier path starts with an external crate root.
+    fn is_external_qualifier(&self, path: &[String], ctx: &Ctx) -> bool {
+        let Some(first) = path.first().map(String::as_str) else {
+            return false;
+        };
+        if matches!(first, "std" | "core" | "alloc") {
+            return true;
+        }
+        path.len() > 1
+            && !matches!(first, "crate" | "self" | "super" | "Self")
+            && !self.local_roots.contains(first)
+            && !ctx.imports.contains_key(first)
     }
 
     /// Candidate module-join strings for a qualifier path (excluding the callee
@@ -817,9 +969,42 @@ impl Lowerer {
         match path[0].as_str() {
             "crate" => vec![join_crate(&path[1..])],
             "self" => vec![join_under(&ctx.module_join, &path[1..])],
-            "super" => vec![join_under(&parent_module(&ctx.module_join), &path[1..])],
+            "super" => {
+                let mut base = ctx.module_join.clone();
+                let mut idx = 0;
+                while idx < path.len() && path[idx] == "super" {
+                    base = parent_module(&base);
+                    idx += 1;
+                }
+                vec![join_under(&base, &path[idx..])]
+            }
             "Self" => Vec::new(),
-            _ => vec![join_crate(path), join_under(&ctx.module_join, path)],
+            first => {
+                let mut out = Vec::new();
+                if first == self.package {
+                    out.push(join_crate(&path[1..]));
+                }
+                if let Some(imported) = ctx.imports.get(first) {
+                    if let Some(base) = self.imported_module_path(imported) {
+                        out.push(join_under(&base, &path[1..]));
+                    }
+                }
+                out.push(join_crate(path));
+                out.push(join_under(&ctx.module_join, path));
+                dedup(&mut out);
+                out
+            }
+        }
+    }
+
+    /// Resolve a full imported module path into a `crate::...` join string.
+    fn imported_module_path(&self, segs: &[String]) -> Option<String> {
+        let first = segs.first()?.as_str();
+        match first {
+            "crate" => Some(join_crate(&segs[1..])),
+            pkg if pkg == self.package => Some(join_crate(&segs[1..])),
+            local if self.local_roots.contains(local) => Some(join_crate(segs)),
+            _ => None,
         }
     }
 
@@ -885,6 +1070,34 @@ fn mk(ids: Vec<String>, level: &'static str) -> Resolution {
 }
 
 // --- pure helpers -----------------------------------------------------------
+
+/// Report whether a file path or module path belongs to test code.
+fn is_test_path(rel_path: &str, mod_path: &[String]) -> bool {
+    rel_path.starts_with("tests/")
+        || rel_path.contains("/tests/")
+        || mod_path
+            .iter()
+            .any(|s| matches!(s.as_str(), "test" | "tests"))
+}
+
+/// Report whether an item carries a test attribute before the header.
+fn has_cfg_test(item: &Node, src: &str) -> bool {
+    item.child_nodes().any(|n| {
+        if n.kind != cst::ATTR {
+            return false;
+        }
+        let compact: String = n
+            .span
+            .text(src)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        compact == "[cfg(test)]"
+            || compact == "[test]"
+            || compact.starts_with("[cfg(all(test,")
+            || compact.ends_with(",test))]")
+    })
+}
 
 fn mod_join(path: &[String]) -> String {
     if path.is_empty() {
@@ -1314,5 +1527,250 @@ mod tests {
         assert!(g
             .edges()
             .any(|e| e.kind == edge::DEPENDS_ON && e.to == "ext::std"));
+    }
+
+    #[test]
+    fn stdlib_method_list_is_strictly_sorted() {
+        for pair in RUST_STDLIB_METHODS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "RUST_STDLIB_METHODS is not strictly sorted: {} >= {}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn qualified_calls_do_not_fall_through_to_globals() {
+        let g = graph_for(
+            "struct Engine;\n\
+             impl Engine { fn new() -> Engine { Engine } }\n\
+             mod io_helper { pub fn write() {} }\n\
+             mod tests { fn write() {} }\n\
+             fn run() {\n\
+                 std::fs::write();\n\
+                 Vec::new();\n\
+                 Box::new();\n\
+             }",
+        );
+        let calls = call_edges(&g);
+        for (qualifier, callee) in [("std::fs", "write"), ("Vec", "new"), ("Box", "new")] {
+            let edge = calls
+                .iter()
+                .find(|e| {
+                    e.props.get("qualifier") == Some(&Json::str(qualifier))
+                        && e.props.get("callee") == Some(&Json::str(callee))
+                })
+                .unwrap_or_else(|| panic!("missing call edge for {qualifier}::{callee}"));
+            assert_eq!(
+                edge.props.get("resolution"),
+                Some(&Json::str("external")),
+                "{qualifier}::{callee}() must resolve as external"
+            );
+            assert_eq!(edge.props.get("resolved"), Some(&Json::Bool(false)));
+        }
+    }
+
+    #[test]
+    fn stdlib_method_guard_blocks_unanchored_calls_only() {
+        let g = graph_for(
+            "struct Doc;\n\
+             impl Doc {\n\
+                 fn lines(&self) {}\n\
+                 fn to_string(&self) {}\n\
+                 fn file_name(&self) {}\n\
+                 fn inspect(&self) { self.file_name(); }\n\
+             }\n\
+             struct Engine;\n\
+             impl Engine { fn run(&self) {} }\n\
+             fn caller(s: Doc, x: Doc, p: Doc, e: Engine) {\n\
+                 s.lines();\n\
+                 x.to_string();\n\
+                 p.file_name();\n\
+                 e.run();\n\
+             }",
+        );
+        let calls = call_edges(&g);
+
+        for callee in ["lines", "to_string", "file_name"] {
+            let edge = calls
+                .iter()
+                .find(|e| {
+                    e.from.starts_with("fn::crate::caller")
+                        && e.props.get("callee") == Some(&Json::str(callee))
+                })
+                .unwrap_or_else(|| panic!("missing caller edge for .{callee}()"));
+            assert_eq!(
+                edge.props.get("resolution"),
+                Some(&Json::str("external")),
+                "unanchored .{callee}() must resolve as external"
+            );
+        }
+
+        let recv = calls
+            .iter()
+            .find(|e| {
+                e.from.starts_with("fn::crate::Doc::inspect")
+                    && e.props.get("callee") == Some(&Json::str("file_name"))
+            })
+            .expect("missing self.file_name() edge");
+        assert_eq!(recv.props.get("resolution"), Some(&Json::str("receiver")));
+        assert_eq!(recv.props.get("resolved"), Some(&Json::Bool(true)));
+
+        let domain = calls
+            .iter()
+            .find(|e| {
+                e.from.starts_with("fn::crate::caller")
+                    && e.props.get("callee") == Some(&Json::str("run"))
+            })
+            .expect("missing e.run() edge");
+        assert_eq!(
+            domain.props.get("resolution"),
+            Some(&Json::str("global_method"))
+        );
+        assert_eq!(domain.props.get("resolved"), Some(&Json::Bool(true)));
+    }
+
+    #[test]
+    fn test_scoped_functions_do_not_resolve_production_bare_calls() {
+        let lib_tree = parse(
+            "src/lib.rs",
+            "fn prod() { write(); helper(); fetch_cli(); }\n\
+             mod tests {\n\
+                 fn write() {}\n\
+                 fn local_caller() { write(); }\n\
+             }\n\
+             #[cfg(test)]\n\
+             mod custom_support {\n\
+                 fn helper() {}\n\
+             }",
+        );
+        let cli_tree = parse("tests/cli.rs", "fn fetch_cli() {}");
+        let files = vec![
+            SourceFile {
+                rel_path: "src/lib.rs".to_string(),
+                module_path: vec![],
+                source: &lib_tree.source,
+                root: &lib_tree.root,
+            },
+            SourceFile {
+                rel_path: "tests/cli.rs".to_string(),
+                module_path: vec!["cli".to_string()],
+                source: &cli_tree.source,
+                root: &cli_tree.root,
+            },
+        ];
+        let g = lower("demo", &files, &[]);
+        let calls = call_edges(&g);
+
+        for callee in ["write", "helper", "fetch_cli"] {
+            let edge = calls
+                .iter()
+                .find(|e| {
+                    e.from.starts_with("fn::crate::prod")
+                        && e.props.get("callee") == Some(&Json::str(callee))
+                })
+                .unwrap_or_else(|| panic!("missing prod call to {callee}()"));
+            assert_eq!(
+                edge.props.get("resolution"),
+                Some(&Json::str("external")),
+                "production bare call to test helper {callee}() must stay external"
+            );
+        }
+
+        let local = calls
+            .iter()
+            .find(|e| {
+                e.from.starts_with("fn::crate::tests::local_caller")
+                    && e.props.get("callee") == Some(&Json::str("write"))
+            })
+            .expect("missing local call inside mod tests");
+        assert_eq!(local.props.get("resolution"), Some(&Json::str("local")));
+        assert_eq!(local.props.get("resolved"), Some(&Json::Bool(true)));
+    }
+
+    #[test]
+    fn external_qualified_type_does_not_collide_with_local_type() {
+        let lib_tree = parse(
+            "src/lib.rs",
+            "struct Error;\n\
+             impl Error {\n\
+                 fn new() -> Self { Self }\n\
+             }\n\
+             fn caller() {\n\
+                 let _ = std::io::Error::new();\n\
+                 let _ = Error::new();\n\
+             }",
+        );
+        let files = vec![SourceFile {
+            rel_path: "src/lib.rs".to_string(),
+            module_path: vec![],
+            source: &lib_tree.source,
+            root: &lib_tree.root,
+        }];
+        let g = lower("demo", &files, &[]);
+        let calls = call_edges(&g);
+        let std_err = calls
+            .iter()
+            .find(|e| e.props.get("qualifier") == Some(&Json::str("std::io::Error")))
+            .expect("missing std::io::Error::new() edge");
+        assert_eq!(
+            std_err.props.get("resolution"),
+            Some(&Json::str("external"))
+        );
+        assert_eq!(std_err.props.get("resolved"), Some(&Json::Bool(false)));
+
+        let local_err = calls
+            .iter()
+            .find(|e| e.props.get("qualifier") == Some(&Json::str("Error")))
+            .expect("missing Error::new() edge");
+        assert_eq!(
+            local_err.props.get("resolution"),
+            Some(&Json::str("qualified_type"))
+        );
+        assert_eq!(local_err.props.get("resolved"), Some(&Json::Bool(true)));
+    }
+
+    #[test]
+    fn qualified_module_resolves_imported_package_and_multi_super_paths() {
+        let a_tree = parse("src/alpha/beta.rs", "pub fn helper() {}");
+        let b_tree = parse(
+            "src/gamma/delta/mod.rs",
+            "use crate::alpha::beta;\n\
+             fn run() {\n\
+                 beta::helper();\n\
+                 demo::alpha::beta::helper();\n\
+                 super::super::alpha::beta::helper();\n\
+             }",
+        );
+        let files = vec![
+            SourceFile {
+                rel_path: "src/alpha/beta.rs".to_string(),
+                module_path: vec!["alpha".to_string(), "beta".to_string()],
+                source: &a_tree.source,
+                root: &a_tree.root,
+            },
+            SourceFile {
+                rel_path: "src/gamma/delta/mod.rs".to_string(),
+                module_path: vec!["gamma".to_string(), "delta".to_string()],
+                source: &b_tree.source,
+                root: &b_tree.root,
+            },
+        ];
+        let g = lower("demo", &files, &[]);
+        let calls = call_edges(&g);
+        for qualifier in ["beta", "demo::alpha::beta", "super::super::alpha::beta"] {
+            let edge = calls
+                .iter()
+                .find(|e| e.props.get("qualifier") == Some(&Json::str(qualifier)))
+                .unwrap_or_else(|| panic!("missing call with qualifier {qualifier}"));
+            assert_eq!(
+                edge.props.get("resolution"),
+                Some(&Json::str("qualified")),
+                "expected qualified resolution for {qualifier}"
+            );
+            assert_eq!(edge.props.get("resolved"), Some(&Json::Bool(true)));
+        }
     }
 }

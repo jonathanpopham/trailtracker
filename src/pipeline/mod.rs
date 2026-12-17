@@ -90,6 +90,40 @@ pub struct AnalyzeOptions {
     /// filtered, so fixtures and exported sources are unaffected. See
     /// [`ignore`] for the exact supported pattern subset.
     pub no_ignore: bool,
+    /// Exclude non-production source paths such as tests, demos, examples,
+    /// benchmarks, fixtures, testdata, docs sites, and evaluation corpora.
+    pub scope_production: bool,
+    /// Exclude repository-relative paths matching any configured glob pattern.
+    pub exclude_globs: Vec<String>,
+}
+
+/// Return true when a repository-relative path belongs to non-production code.
+/// Non-production paths include `eval/corpus/` prefixes and test, demo, example,
+/// benchmark, fixture, testdata, and docs-site directory components.
+pub fn is_non_production_path(rel: &str) -> bool {
+    let normalized = rel.trim_start_matches("./");
+    if normalized.starts_with("eval/corpus/") {
+        return true;
+    }
+    let mut parts = normalized.split('/');
+    // Drop the final filename so the loop inspects only directory components.
+    let _ = parts.next_back();
+    parts.any(|component| {
+        matches!(
+            component,
+            "tests"
+                | "test"
+                | "__tests__"
+                | "demos"
+                | "demo"
+                | "examples"
+                | "benchmarks"
+                | "bench"
+                | "fixtures"
+                | "testdata"
+                | "docs-site"
+        )
+    })
 }
 
 /// Analyze every supported source file under `root` and return the canonical
@@ -135,6 +169,14 @@ pub fn analyze_dir_with(root: &Path, opts: &AnalyzeOptions) -> io::Result<Analys
     let mut failed: Vec<(usize, String)> = Vec::new();
     for path in &src_files {
         let rel = rel_path(root, path);
+        if (opts.scope_production && is_non_production_path(&rel))
+            || opts
+                .exclude_globs
+                .iter()
+                .any(|glob| path_matches_glob(glob, &rel))
+        {
+            continue;
+        }
         let Some(fe_idx) = file_front_end(&front_ends, &rel) else {
             continue; // no front end claims this extension
         };
@@ -791,5 +833,164 @@ mod tests {
         // Unknown and extensionless files are claimed by no front end.
         assert_eq!(file_front_end(&fes, "README.md"), None);
         assert_eq!(file_front_end(&fes, "Makefile"), None);
+    }
+
+    fn write_scope_fixture(root: &Path) {
+        write_fixture(root);
+        fs::create_dir_all(root.join("demos/app")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::create_dir_all(root.join("benchmarks/fixtures")).unwrap();
+        fs::create_dir_all(root.join("eval/corpus")).unwrap();
+        fs::write(root.join("demos/app/demo.rs"), "pub fn demo_fn() {}\n").unwrap();
+        fs::write(root.join("tests/integration.rs"), "pub fn test_fn() {}\n").unwrap();
+        fs::write(
+            root.join("benchmarks/fixtures/bench.rs"),
+            "pub fn bench_fn() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("eval/corpus/sample.rs"),
+            "pub fn corpus_fn() {}\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn non_production_path_classifier_matches_expected_directories() {
+        assert!(is_non_production_path("eval/corpus/sample.rs"));
+        assert!(is_non_production_path("./eval/corpus/sample.rs"));
+        assert!(is_non_production_path("tests/integration.rs"));
+        assert!(is_non_production_path("./demos/app/main.rs"));
+        assert!(is_non_production_path("crates/a/__tests__/unit.ts"));
+        assert!(is_non_production_path("benchmarks/fixtures/case.rs"));
+        assert!(is_non_production_path("docs-site/src/page.tsx"));
+        assert!(is_non_production_path("pkg/testdata/sample.go"));
+        assert!(is_non_production_path("pkg/examples/basic.rs"));
+        assert!(is_non_production_path("pkg/bench/run.rs"));
+        assert!(is_non_production_path("pkg/demo/run.rs"));
+        assert!(is_non_production_path("pkg/test/run.rs"));
+        assert!(!is_non_production_path("src/lib.rs"));
+        assert!(!is_non_production_path("src/tests.rs"));
+        assert!(!is_non_production_path("eval/runner.rs"));
+        assert!(!is_non_production_path("tests.rs"));
+    }
+
+    #[test]
+    fn default_options_keep_demos_and_tests_files() {
+        let root = temp_root("scope-default");
+        write_scope_fixture(&root);
+
+        let default_run = analyze_dir_opts(&root, AnalyzeOptions::default()).unwrap();
+        let jsonl = default_run.graph.to_jsonl();
+        assert!(jsonl.contains("src/lib.rs"), "missing src/lib.rs");
+        assert!(jsonl.contains("demos/app/demo.rs"), "missing demos file");
+        assert!(jsonl.contains("tests/integration.rs"), "missing tests file");
+        assert!(
+            jsonl.contains("benchmarks/fixtures/bench.rs"),
+            "missing benchmarks file"
+        );
+        assert!(
+            jsonl.contains("eval/corpus/sample.rs"),
+            "missing eval/corpus file"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scope_production_excludes_non_production_and_keeps_src() {
+        let root = temp_root("scope-production");
+        write_scope_fixture(&root);
+
+        let prod = analyze_dir_opts(
+            &root,
+            AnalyzeOptions {
+                scope_production: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let jsonl = prod.graph.to_jsonl();
+        assert!(jsonl.contains("src/lib.rs"), "src/lib.rs must stay");
+        assert!(jsonl.contains("src/util.rs"), "src/util.rs must stay");
+        assert!(
+            jsonl.contains("tools/script.py"),
+            "tools/script.py must stay"
+        );
+        assert!(
+            !jsonl.contains("demos/app/demo.rs"),
+            "demos file must be excluded"
+        );
+        assert!(
+            !jsonl.contains("tests/integration.rs"),
+            "tests file must be excluded"
+        );
+        assert!(
+            !jsonl.contains("benchmarks/fixtures/bench.rs"),
+            "benchmarks file must be excluded"
+        );
+        assert!(
+            !jsonl.contains("eval/corpus/sample.rs"),
+            "eval/corpus file must be excluded"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exclude_globs_exclude_matching_files() {
+        let root = temp_root("exclude-globs");
+        write_scope_fixture(&root);
+
+        let filtered = analyze_dir_opts(
+            &root,
+            AnalyzeOptions {
+                exclude_globs: vec!["demos/**".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let jsonl = filtered.graph.to_jsonl();
+        assert!(jsonl.contains("src/lib.rs"), "src/lib.rs must stay");
+        assert!(
+            jsonl.contains("tests/integration.rs"),
+            "non-matching tests file must stay"
+        );
+        assert!(
+            !jsonl.contains("demos/app/demo.rs"),
+            "matching demos file must be excluded"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scope_production_cold_and_warm_cache_runs_are_byte_identical() {
+        let root = temp_root("scope-cache");
+        write_scope_fixture(&root);
+        let cache_dir = root.join(".trailtracker-cache");
+
+        let uncached = analyze_dir_opts(
+            &root,
+            AnalyzeOptions {
+                scope_production: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cached_opts = AnalyzeOptions {
+            cache_dir: Some(cache_dir),
+            scope_production: true,
+            ..Default::default()
+        };
+        let cold = analyze_dir_with(&root, &cached_opts).unwrap();
+        let warm = analyze_dir_with(&root, &cached_opts).unwrap();
+
+        assert_eq!(cold.graph.to_jsonl(), uncached.graph.to_jsonl());
+        assert_eq!(warm.graph.to_jsonl(), cold.graph.to_jsonl());
+        assert_eq!(stats_tuple(&cold.stats), stats_tuple(&uncached.stats));
+        assert_eq!(stats_tuple(&warm.stats), stats_tuple(&cold.stats));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
